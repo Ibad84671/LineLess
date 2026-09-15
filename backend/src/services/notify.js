@@ -1,11 +1,13 @@
 // Notification worker: consumes queue events from SQS and delivers email
-// (SES) / SMS (SNS) asynchronously. Guarantees:
-// - Idempotent per event id: a notification record is written with a
-//   conditional put before sending, so SQS redelivery or retries can never
-//   spam a customer twice.
-// - Never blocks queue operations (runs entirely downstream of EventBridge).
-// - SES/SNS configuration is optional; when absent the delivery is skipped
-//   and logged (the platform still works with live queue pages).
+// (SES) / SMS (SNS) asynchronously.
+//
+// Delivery is at-least-once. DynamoDB records the notification state so SQS
+// redelivery does not spam already-sent messages, while failed deliveries stay
+// retryable instead of being permanently suppressed by a pre-send log entry.
+// A short processing lease also prevents ordinary concurrent deliveries of the
+// same event. A crash after a provider accepts a message but before the SENT
+// write can still produce a duplicate; that is an inherent limitation without
+// an end-to-end provider idempotency key.
 
 import { SESv2Client, SendEmailCommand } from '@aws-sdk/client-sesv2';
 import { SNSClient, PublishCommand } from '@aws-sdk/client-sns';
@@ -25,6 +27,9 @@ const SUBJECTS = {
   QUEUE_CLOSED: 'Queue closed',
 };
 
+const PROCESSING_LEASE_S = 5 * 60;
+const NOTIFICATION_TTL_S = 30 * 86400;
+
 function emailBody(type, d) {
   const queue = sanitizeText(d.queueName ?? 'the queue', 100);
   const ticket = sanitizeText(d.display ?? '', 12);
@@ -40,6 +45,81 @@ function emailBody(type, d) {
     default:
       return `Update for ${queue}: your number ${ticket}.`;
   }
+}
+
+function isConditionalFailure(err) {
+  return err?.name === 'TransactionCanceledException' || err?.name === 'ConditionalCheckFailedException';
+}
+
+/**
+ * Claims one notification delivery. Returns false when another worker owns
+ * a fresh processing lease or the notification has already been sent.
+ */
+async function claimNotification(store, orgId, eventId, type, queueId) {
+  const ts = Math.floor(Date.now() / 1000);
+  const key = keys.notificationLog(orgId, eventId);
+  const item = {
+    PK: key.PK,
+    SK: key.SK,
+    entityType: 'Notification',
+    eventId,
+    type,
+    queueId,
+    status: 'PROCESSING',
+    leaseUntil: ts + PROCESSING_LEASE_S,
+    createdAt: new Date(ts * 1000).toISOString(),
+    expiresAt: ts + NOTIFICATION_TTL_S,
+  };
+
+  try {
+    await store.transactWrite([{
+      Put: {
+        Item: item,
+        ConditionExpression: 'attribute_not_exists(PK)',
+      },
+    }]);
+    return true;
+  } catch (err) {
+    if (!isConditionalFailure(err)) throw err;
+  }
+
+  const existing = await store.get(key);
+  if (!existing || existing.status === 'SENT' || existing.status === 'SKIPPED') return false;
+  if (existing.status === 'PROCESSING' && Number(existing.leaseUntil) > ts) return false;
+
+  try {
+    await store.update({
+      Key: key,
+      UpdateExpression: 'SET #status = :processing, leaseUntil = :leaseUntil, updatedAt = :updatedAt',
+      ConditionExpression: '(#status = :pending OR #status = :processing) AND (attribute_not_exists(leaseUntil) OR leaseUntil <= :now)',
+      ExpressionAttributeNames: { '#status': 'status' },
+      ExpressionAttributeValues: {
+        ':processing': 'PROCESSING',
+        ':pending': 'PENDING',
+        ':leaseUntil': ts + PROCESSING_LEASE_S,
+        ':updatedAt': new Date(ts * 1000).toISOString(),
+        ':now': ts,
+      },
+    });
+    return true;
+  } catch (err) {
+    if (isConditionalFailure(err)) return false;
+    throw err;
+  }
+}
+
+async function markNotification(store, orgId, eventId, status, extra = {}) {
+  await store.update({
+    Key: keys.notificationLog(orgId, eventId),
+    UpdateExpression: 'SET #status = :status, updatedAt = :now, leaseUntil = :zero',
+    ExpressionAttributeNames: { '#status': 'status' },
+    ExpressionAttributeValues: {
+      ':status': status,
+      ':now': new Date().toISOString(),
+      ':zero': 0,
+      ...extra,
+    },
+  });
 }
 
 /**
@@ -62,37 +142,8 @@ export async function processNotification(event, { store = db() } = {}) {
     return notifyQueueClosed(store, event);
   }
 
-  // Idempotency: conditional put wins exactly once per event id. The key is
-  // the full notificationLog key (PK + SK = NTF#eventId) — using a constant SK
-  // here would make the first notification ever block all later ones for the
-  // organization, because attribute_not_exists evaluates against the whole key.
-  try {
-    await store.transactWrite([
-      {
-        Put: {
-          Item: {
-            PK: keys.notificationLog(orgId, eventId).PK,
-            SK: keys.notificationLog(orgId, eventId).SK,
-            entityType: 'Notification',
-            eventId,
-            type,
-            queueId: d.queueId,
-            createdAt: new Date().toISOString(),
-            expiresAt: Math.floor(Date.now() / 1000) + 30 * 86400,
-          },
-          ConditionExpression: 'attribute_not_exists(PK)',
-        },
-      },
-    ]);
-  } catch (err) {
-    if (err?.name === 'TransactionCanceledException' || err?.name === 'ConditionalCheckFailedException') {
-      logger.info('Duplicate notification suppressed', { eventId, type });
-      return true;
-    }
-    throw err;
-  }
+  if (!await claimNotification(store, orgId, eventId, type, d.queueId)) return true;
 
-  // Resolve the customer's contact info from their entry.
   const entry = await store.get({
     PK: `Q#${d.queueId}`,
     SK: `ENTRY#${String(d.ticket ?? '').padStart(Number(d.padWidth ?? 3), '0')}`,
@@ -101,59 +152,68 @@ export async function processNotification(event, { store = db() } = {}) {
   const contact = await resolveContact(store, d.token, entry);
 
   if (!contact.email && !contact.phone) {
+    await markNotification(store, orgId, eventId, 'SKIPPED');
     logger.info('No contact info for customer; notification skipped', { type });
     return true;
   }
 
-  await deliver(type, d, contact);
+  const delivered = await deliver(type, d, contact);
+  if (!delivered) {
+    await markNotification(store, orgId, eventId, 'PENDING');
+    throw new Error(`Notification delivery failed for ${type}`);
+  }
+
+  await markNotification(store, orgId, eventId, 'SENT');
   return true;
 }
 
 async function notifyQueueClosed(store, event) {
   const d = event.detail ?? {};
-  const res = await store.query({
+  const entries = await queryAll(store, {
     KeyConditionExpression: 'PK = :p',
     FilterExpression: '#st = :w',
     ExpressionAttributeNames: { '#st': 'state' },
     ExpressionAttributeValues: { ':p': `Q#${d.queueId}`, ':w': 'WAITING' },
-    Limit: 500,
   });
-  for (const entry of res.items) {
+
+  for (const entry of entries) {
     const perCustomerId = `${event.id}:${entry.ticket}`;
-    try {
-      await store.transactWrite([
-        {
-          Put: {
-            Item: {
-              PK: keys.notificationLog(d.orgId, perCustomerId).PK,
-              SK: keys.notificationLog(d.orgId, perCustomerId).SK,
-              entityType: 'Notification',
-              eventId: perCustomerId,
-              type: 'QUEUE_CLOSED',
-              queueId: d.queueId,
-              createdAt: new Date().toISOString(),
-              expiresAt: Math.floor(Date.now() / 1000) + 30 * 86400,
-            },
-            ConditionExpression: 'attribute_not_exists(PK)',
-          },
-        },
-      ]);
-    } catch {
-      continue; // already notified this customer for this closure
-    }
+    if (!await claimNotification(store, d.orgId, perCustomerId, 'QUEUE_CLOSED', d.queueId)) continue;
+
     const contact = await resolveContact(store, entry.token, entry);
-    if (contact.email || contact.phone) {
-      await deliver('QUEUE_CLOSED', { ...d, display: entry.display }, contact);
+    if (!contact.email && !contact.phone) {
+      await markNotification(store, d.orgId, perCustomerId, 'SKIPPED');
+      continue;
     }
+
+    const delivered = await deliver('QUEUE_CLOSED', { ...d, display: entry.display }, contact);
+    if (!delivered) {
+      await markNotification(store, d.orgId, perCustomerId, 'PENDING');
+      throw new Error(`Notification delivery failed for QUEUE_CLOSED ticket ${entry.ticket}`);
+    }
+    await markNotification(store, d.orgId, perCustomerId, 'SENT');
   }
   return true;
+}
+
+async function queryAll(store, args) {
+  const items = [];
+  let cursor;
+  do {
+    const res = await store.query({ ...args, ...(cursor ? { ExclusiveStartKey: cursor } : {}) });
+    items.push(...res.items);
+    cursor = res.nextCursor;
+  } while (cursor);
+  return items;
 }
 
 async function deliver(type, d, contact) {
   const body = emailBody(type, d);
   let sent = false;
+  let configured = false;
 
   if (contact.email && env.senderEmail) {
+    configured = true;
     if (!sesClient) sesClient = new SESv2Client({ region: env.region });
     try {
       await sesClient.send(new SendEmailCommand({
@@ -173,6 +233,7 @@ async function deliver(type, d, contact) {
   }
 
   if (contact.phone && env.smsTopicArn) {
+    configured = true;
     if (!snsClient) snsClient = new SNSClient({ region: env.region });
     try {
       await snsClient.send(new PublishCommand({
@@ -189,8 +250,14 @@ async function deliver(type, d, contact) {
   }
 
   if (!sent) {
-    logger.warn('Notification not delivered (channel unconfigured or failed)', { type });
+    if (!configured) {
+      logger.info('Notification skipped because no delivery channel is configured', { type });
+      return true;
+    }
+    logger.warn('Notification delivery failed; leaving event retryable', { type });
   }
+
+  return sent;
 }
 
 async function resolveContact(store, token, entry) {
