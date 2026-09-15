@@ -16,6 +16,34 @@ async function loadQueue(queueId, store) {
   return queue;
 }
 
+/**
+ * Query every DynamoDB page for a partition/index query. DynamoDB Query is
+ * paginated at 1 MB, so a single QueryCommand is not sufficient for counts
+ * or "first N matching" reads when a queue has accumulated history.
+ */
+async function queryAll(store, args, { maxItems = Infinity } = {}) {
+  const items = [];
+  let cursor;
+  do {
+    const res = await store.query({ ...args, ...(cursor ? { ExclusiveStartKey: cursor } : {}) });
+    items.push(...res.items);
+    if (items.length >= maxItems) return items.slice(0, maxItems);
+    cursor = res.nextCursor;
+  } while (cursor);
+  return items;
+}
+
+async function countQueryAll(store, args) {
+  let count = 0;
+  let cursor;
+  do {
+    const res = await store.query({ ...args, ...(cursor ? { ExclusiveStartKey: cursor } : {}) });
+    count += res.count ?? res.items.length;
+    cursor = res.nextCursor;
+  } while (cursor);
+  return count;
+}
+
 async function displayOf(store, queue, ticket) {
   if (!ticket) return null;
   const entry = await store.get({
@@ -25,15 +53,15 @@ async function displayOf(store, queue, ticket) {
   return entry?.display ?? null;
 }
 
+/** Counts all WAITING entries, including entries beyond DynamoDB's first page. */
 async function countWaiting(store, queueId) {
-  const res = await store.query({
+  return countQueryAll(store, {
     KeyConditionExpression: 'PK = :p',
     FilterExpression: '#st = :s',
     ExpressionAttributeNames: { '#st': 'state' },
     ExpressionAttributeValues: { ':p': keys.queuePartition(queueId), ':s': 'WAITING' },
     Select: 'COUNT',
   });
-  return res.count;
 }
 
 /** Public join-page data: queue identity + live counters, no customer data. */
@@ -65,14 +93,14 @@ export async function getPublicQueue(queueId, { store = db() } = {}) {
 /** TV / reception display state: now serving + next up. */
 export async function getDisplayState(queueId, { store = db() } = {}) {
   const queue = await loadQueue(queueId, store);
-  const res = await store.query({
+  const items = await queryAll(store, {
     KeyConditionExpression: 'PK = :p',
     FilterExpression: '#st = :waiting',
     ExpressionAttributeNames: { '#st': 'state' },
     ExpressionAttributeValues: { ':p': keys.queuePartition(queueId), ':waiting': 'WAITING' },
     ScanIndexForward: true,
-    Limit: 8,
-  });
+  }, { maxItems: 8 });
+
   return {
     queueId,
     name: queue.name,
@@ -80,7 +108,7 @@ export async function getDisplayState(queueId, { store = db() } = {}) {
     status: queue.status,
     paused: Boolean(queue.paused),
     nowServing: await displayOf(store, queue, queue.nowServing),
-    next: res.items.map((e) => ({ display: e.display, ticket: e.ticket })),
+    next: items.map((e) => ({ display: e.display, ticket: e.ticket })),
     updatedAt: queue.updatedAt ?? null,
   };
 }
@@ -125,13 +153,13 @@ export async function getCustomerSession(token, { store = db(), now = () => new 
     nowServingDisplay: await displayOf(store, queue, queue.nowServing),
     queueStatus: queue.status,
     queuePaused: Boolean(queue.paused),
-    updatedAt: now(),
+    updatedAt: queue.updatedAt ?? now(),
   };
 }
 
 async function countWaitingBeforeMe(store, queue, ticket) {
   if (ticket <= 1) return 0;
-  const res = await store.query({
+  return countQueryAll(store, {
     KeyConditionExpression: 'PK = :p AND SK BETWEEN :lo AND :hi',
     FilterExpression: '#st = :waiting',
     ExpressionAttributeNames: { '#st': 'state' },
@@ -143,11 +171,12 @@ async function countWaitingBeforeMe(store, queue, ticket) {
     },
     Select: 'COUNT',
   });
-  return res.count;
 }
 
 function maskName(name) {
-  const parts = name.trim().split(/\s+/);
+  const value = String(name ?? '').trim();
+  if (!value) return null;
+  const parts = value.split(/\s+/);
   const first = parts[0];
   const initial = parts.length > 1 ? ` ${parts[parts.length - 1][0].toUpperCase()}.` : '';
   return `${first[0].toUpperCase()}${first.slice(1).toLowerCase()}${initial}`.trim();
@@ -157,7 +186,7 @@ function maskName(name) {
  * beyond a masked name so the screen never shows full PII). */
 export async function getQueueState(queueId, { store = db() } = {}) {
   const queue = await loadQueue(queueId, store);
-  const res = await store.query({
+  const items = await queryAll(store, {
     KeyConditionExpression: 'PK = :p',
     FilterExpression: '#st IN (:w, :c)',
     ExpressionAttributeNames: { '#st': 'state' },
@@ -167,11 +196,10 @@ export async function getQueueState(queueId, { store = db() } = {}) {
       ':c': 'CALLED',
     },
     ScanIndexForward: true,
-    Limit: 200,
-  });
+  }, { maxItems: 200 });
 
   let position = 0;
-  const entries = res.items.map((e) => {
+  const entries = items.map((e) => {
     let estimateMinutes = 0;
     if (e.state === 'WAITING') {
       estimateMinutes = estimateWaitMinutes(position, queue, queue.paused).minutes;
