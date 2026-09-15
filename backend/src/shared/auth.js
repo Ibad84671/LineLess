@@ -53,7 +53,7 @@ function b64urlToBuffer(s) {
   return Buffer.from(s, 'base64url');
 }
 
-/** Verifies signature + iss + exp + token_use. Returns payload or throws unauthorized. */
+/** Verifies signature + issuer + expiry + token type. Returns payload or throws unauthorized. */
 export async function verifyAccessToken(token) {
   if (!token || typeof token !== 'string') throw unauthorized();
   const parts = token.split('.');
@@ -71,7 +71,13 @@ export async function verifyAccessToken(token) {
   if (payload.token_use !== 'access' || payload.client_id !== env.appClientId) {
     throw unauthorized('Wrong token type');
   }
-  if (typeof payload.exp === 'number' && payload.exp * 1000 < Date.now()) {
+  // Cognito access tokens always carry an expiry. Treat a missing/malformed
+  // expiry as invalid instead of accidentally accepting an otherwise valid
+  // signature forever.
+  if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp)) {
+    throw unauthorized('Invalid token expiry');
+  }
+  if (payload.exp * 1000 <= Date.now()) {
     throw unauthorized('Token expired');
   }
   const jwks = await fetchJwks();
@@ -164,4 +170,3 @@ export function authorizeQueueAccess(queueMeta, ctx, minRole = ROLES.STAFF) {
 }
 
 export { notFound };
-
