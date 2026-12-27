@@ -391,10 +391,12 @@ export async function callNext(
         Update: {
           Key: keys.queueMeta(queueId),
           UpdateExpression: 'SET nowServing = :t, lastServedTicket = :prevT, lastCalledAt = :now, updatedAt = :now',
+          ConditionExpression: queue.nowServing ? 'nowServing = :expectedNowServing' : 'attribute_not_exists(nowServing)',
           ExpressionAttributeValues: {
             ':t': candidate.ticket,
             ':prevT': candidate.ticket - 1,
             ':now': ts,
+            ...(queue.nowServing ? { ':expectedNowServing': queue.nowServing } : {}),
           },
         },
       },
