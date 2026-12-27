@@ -4,7 +4,7 @@ LineLess is a serverless virtual queue application. Customers can join a queue f
 
 The project uses AWS managed services and CloudFormation. It is intended to demonstrate API design, event-driven workflows, real-time updates, authentication, and infrastructure deployment.
 
-[![Tests](https://img.shields.io/badge/tests-58%2F58%20passing-0A0A0A?style=for-the-badge)](https://github.com/Ibad84671/LineLess/actions)
+[![Tests](https://img.shields.io/badge/tests-103%2F103%20passing-0A0A0A?style=for-the-badge)](https://github.com/Ibad84671/LineLess/actions)
 [![AWS](https://img.shields.io/badge/AWS-serverless-FF9900?style=for-the-badge&logo=amazon-aws&logoColor=white)](https://aws.amazon.com/serverless/)
 [![Node.js](https://img.shields.io/badge/Node.js-22%2B-339933?style=for-the-badge&logo=node.js&logoColor=white)](https://nodejs.org/)
 [![License](https://img.shields.io/badge/license-MIT-111111?style=for-the-badge)](LICENSE)
