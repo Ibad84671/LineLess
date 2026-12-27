@@ -256,15 +256,12 @@ LineLess/
 
 ## Quality Gates
 
-Current baseline:
+Latest verified CI run: **103 tests passed, 0 failed**.
 
 ```text
-Unit             ✓
-Integration      ✓
-CloudFormation   ✓
-WebSocket        ✓
---------------------
-Total            58 / 58 PASS
+Unit / integration / infrastructure / WebSocket checks
+103 passed
+0 failed
 ```
 
 Run the complete suite:
