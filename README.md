@@ -1,10 +1,8 @@
 # LineLess
 
-> **Join the Queue. Skip the Wait.**
+LineLess is a serverless virtual queue application. Customers can join a queue from a link, track their position and estimated wait, and receive updates when the queue moves. Staff can manage queues from a separate dashboard.
 
-LineLess is a real-time, serverless virtual queue platform for businesses that want to replace physical waiting lines with a live digital experience.
-
-Customers can join remotely, keep their place on their phone, see live movement and estimated wait time, and receive turn notifications. Staff get a fast queue console for calling, skipping, recalling, pausing, resuming, and closing queues.
+The project uses AWS managed services and CloudFormation. It is intended to demonstrate API design, event-driven workflows, real-time updates, authentication, and infrastructure deployment.
 
 [![Tests](https://img.shields.io/badge/tests-58%2F58%20passing-0A0A0A?style=for-the-badge)](https://github.com/Ibad84671/LineLess/actions)
 [![AWS](https://img.shields.io/badge/AWS-serverless-FF9900?style=for-the-badge&logo=amazon-aws&logoColor=white)](https://aws.amazon.com/serverless/)
@@ -405,6 +403,6 @@ MIT — see [LICENSE](LICENSE).
 
 ## Author
 
-Built by **Ibad Shaikh** as an AWS/serverless architecture portfolio project.
+Built by **Ibadur Rahman Shaikh** as an AWS and serverless application project.
 
 **LineLess — Join the Queue. Skip the Wait.**
