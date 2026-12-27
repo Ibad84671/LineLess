@@ -393,14 +393,14 @@ export async function callNext(
           UpdateExpression: 'SET nowServing = :t, lastServedTicket = :prevT, lastCalledAt = :now, updatedAt = :now',
           ConditionExpression: queue.nowServing
             ? 'nowServing = :expectedNowServing'
-            : '(attribute_not_exists(nowServing) OR attribute_type(nowServing, :nullType))',
+            : 'attribute_not_exists(nowServing) OR nowServing = :nullValue',
           ExpressionAttributeValues: {
             ':t': candidate.ticket,
             ':prevT': candidate.ticket - 1,
             ':now': ts,
             ...(queue.nowServing
               ? { ':expectedNowServing': queue.nowServing }
-              : { ':nullType': 'NULL' }),
+              : { ':nullValue': null }),
           },
         },
       },
