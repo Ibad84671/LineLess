@@ -1,4 +1,4 @@
-# LineLess
+# LineLess: Real-Time Serverless Queue Management on AWS
 
 LineLess is a serverless virtual queue application. Customers can join a queue from a link, track their position and estimated wait, and receive updates when the queue moves. Staff can manage queues from a separate dashboard.
 
